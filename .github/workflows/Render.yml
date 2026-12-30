@@ -1,0 +1,217 @@
+name: Render Blender 1080p60
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_zip:
+        description: "Optional zip filename in repo root (auto-detects newest *.zip if blank)"
+        required: false
+        default: ""
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      batch_id: ${{ steps.cfg.outputs.batch_id }}
+      total_frames: ${{ steps.cfg.outputs.total_frames }}
+      audio_file: ${{ steps.cfg.outputs.audio_file }}
+      zip_name: ${{ steps.cfg.outputs.zip_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack newest zip & read batch_config.json
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="${{ github.event.inputs.batch_zip }}"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git log -n 1 --diff-filter=AM --name-only --pretty=format: -- '*.zip' | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            ZIP=$(ls -1t *.zip 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No .zip file found in repository root."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          unzip -q -o "$ZIP" -x ".github/*"
+          if [ ! -f "batch_config.json" ]; then
+            echo "::error::batch_config.json not found inside $ZIP"
+            exit 1
+          fi
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("batch_config.json", "r", encoding="utf-8") as f:
+              c = json.load(f)
+          print(f"batch_id={c['batch_id']}")
+          print(f"total_frames={c['total_frames']}")
+          print(f"audio_file={c['audio_file']}")
+          PY
+          echo "zip_name=$ZIP" >> "$GITHUB_OUTPUT"
+
+  render_chunk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack batch zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - name: Install Blender, FFmpeg & Python imaging libs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            blender ffmpeg python3-pil python3-numpy fonts-dejavu-core
+
+      - name: Render 60fps Blender Cycles CPU frames & composite 1080p60 chunk
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out_chunks tmp_frames
+          CHUNK=${{ matrix.chunk }}
+          TOTAL=${{ needs.prepare.outputs.total_frames }}
+
+          F_START=$(( (TOTAL * CHUNK) / 12 ))
+          F_END=$(( (TOTAL * (CHUNK + 1)) / 12 - 1 ))
+          printf -v PAD "%02d" "$CHUNK"
+
+          if [ "$F_START" -gt "$F_END" ]; then
+            echo "Chunk $PAD empty; skipping."
+            exit 0
+          fi
+
+          echo "Chunk $PAD: frames ${F_START}-${F_END}"
+          blender --background --python render_chunk.py -- \
+            --start-frame "${F_START}" \
+            --end-frame "${F_END}" \
+            --frames-dir tmp_frames \
+            --width 1280 --height 720 --samples 4
+
+          python3 composite_chunk.py \
+            --start-frame "${F_START}" \
+            --end-frame "${F_END}" \
+            --frames-dir tmp_frames \
+            --output "out_chunks/chunk_${PAD}.mp4"
+
+          rm -rf tmp_frames
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: out_chunks/chunk_*.mp4
+          if-no-files-found: error
+          compression-level: 0
+
+  stitch:
+    needs: [prepare, render_chunk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack batch zip for audio master
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - name: Install FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download all 12 chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: out_chunks
+          merge-multiple: true
+
+      - name: Stitch 60fps chunks & mux -14 LUFS audio
+        shell: bash
+        env:
+          BATCH_ID: ${{ needs.prepare.outputs.batch_id }}
+          AUDIO_FILE: ${{ needs.prepare.outputs.audio_file }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import glob, os, subprocess, sys
+
+          batch_id = os.environ["BATCH_ID"]
+          audio = os.environ["AUDIO_FILE"]
+          out_mp4 = f"{batch_id}_1080p60.mp4"
+
+          chunks = sorted(glob.glob("out_chunks/**/chunk_*.mp4", recursive=True))
+          print(f"Found {len(chunks)} chunks:", chunks)
+          if not chunks:
+              sys.exit("ERROR: No chunk_*.mp4 files found in out_chunks/")
+
+          if not os.path.exists(audio):
+              found = glob.glob(f"**/{os.path.basename(audio)}", recursive=True)
+              if found:
+                  audio = found[0]
+              else:
+                  sys.exit(f"ERROR: Audio file not found: {audio}")
+
+          with open("concat_list.txt", "w", encoding="utf-8") as f:
+              for c in chunks:
+                  abs_c = os.path.abspath(c).replace("'", "'\\''")
+                  f.write(f"file '{abs_c}'\n")
+
+          cmd_copy = [
+              "ffmpeg", "-y", "-v", "warning",
+              "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+              "-i", audio,
+              "-map", "0:v:0", "-map", "1:a:0",
+              "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+              "-shortest", "-movflags", "+faststart",
+              out_mp4,
+          ]
+          res = subprocess.run(cmd_copy)
+          if res.returncode != 0:
+              print("Stream copy failed; falling back to clean H.264 re-encode...")
+              cmd_re = [
+                  "ffmpeg", "-y", "-v", "warning",
+                  "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+                  "-i", audio,
+                  "-map", "0:v:0", "-map", "1:a:0",
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                  "-pix_fmt", "yuv420p", "-r", "60",
+                  "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+                  "-shortest", "-movflags", "+faststart",
+                  out_mp4,
+              ]
+              subprocess.run(cmd_re, check=True)
+
+          assert os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 100000, "Output MP4 missing or too small"
+          subprocess.run([
+              "ffprobe", "-v", "error", "-select_streams", "v:0",
+              "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+              "-of", "default=noprint_wrappers=1", out_mp4
+          ], check=True)
+          print(f"SUCCESS: {out_mp4} ({os.path.getsize(out_mp4) / (1024*1024):.2f} MB)")
+          PY
+
+      - name: Upload final 1080p60 MP4 artifact (.zip download)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.batch_id }}_1080p60
+          path: ${{ needs.prepare.outputs.batch_id }}_1080p60.mp4
+          if-no-files-found: error
+          compression-level: 0
