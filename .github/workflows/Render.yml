@@ -1,4 +1,4 @@
-name: Render Blender 1080p60
+name: Render Blender EEVEE 1080p60 (20-Way Parallel)
 
 on:
   workflow_dispatch:
@@ -69,15 +69,16 @@ jobs:
           set -euo pipefail
           unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
 
-      - name: Install Blender, FFmpeg & Python imaging libs
+      - name: Install Blender, Xvfb, Mesa EGL, FFmpeg & Python imaging libs
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            blender ffmpeg python3-pil python3-numpy fonts-dejavu-core
+            blender xvfb libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libglx-mesa0 \
+            libxkbcommon0 ffmpeg python3-pil python3-numpy fonts-dejavu-core
 
-      - name: Render 60fps Blender Cycles CPU frames & composite 1080p60 chunk
+      - name: Render Blender EEVEE frames & composite 1080p60 chunk
         shell: bash
         run: |
           set -euo pipefail
@@ -95,7 +96,9 @@ jobs:
           fi
 
           echo "Chunk $PAD: frames ${F_START}-${F_END}"
-          blender --background --python render_chunk.py -- \
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_GL_VERSION_OVERRIDE=4.5 \
+            blender --background --python render_chunk.py -- \
             --start-frame "${F_START}" \
             --end-frame "${F_END}" \
             --frames-dir tmp_frames \
@@ -143,7 +146,7 @@ jobs:
           path: out_chunks
           merge-multiple: true
 
-      - name: Stitch 60fps chunks & mux -14 LUFS audio
+      - name: Stitch 60fps chunks & mux -14 LUFS 3-layer cinematic audio
         shell: bash
         env:
           BATCH_ID: ${{ needs.prepare.outputs.batch_id }}
